@@ -13,9 +13,242 @@ import struct
 import mmap
 import math
 import subprocess
-import bitstring
-from bitstring import  ConstBitStream, BitArray #, BitStream, pack, Bits,
-from datetime import datetime, timedelta
+
+# ---------------------------------------------------------------------------
+# Minimal bit stream helpers
+# Replaces the old bitstring dependency (bitstring 4/5 changed API), keeping the
+# find()/pos/read() style used by the RTMD tag getters below.
+# ---------------------------------------------------------------------------
+import shutil
+
+
+class ReadError(Exception):
+    pass
+
+
+def _hex_to_bits(s):
+    h = s[2:] if s.startswith('0x') else s
+    if len(h) % 2:
+        h = h + '0'
+    return ''.join('{:08b}'.format(b) for b in bytes.fromhex(h))
+
+
+def _pattern_bits(pattern):
+    if isinstance(pattern, str):
+        return _hex_to_bits(pattern)
+    if isinstance(pattern, (bytes, bytearray)):
+        return ''.join('{:08b}'.format(b) for b in pattern)
+    raise TypeError('unsupported pattern: %r' % (pattern,))
+
+
+def _parse_spec(spec):
+    """Return (kind, nbits) for read() spec: int or 'uint:16' / 'int:4' / 'intbe:16'."""
+    if isinstance(spec, int):
+        return 'uint', spec
+    kind, n = spec.split(':')
+    return kind, int(n)
+
+
+class BitValue(object):
+    """Value returned by read(): .uint .int .hex .tobytes() and '0x..' comparison."""
+
+    def __init__(self, bits):
+        self._bits = bits
+
+    @property
+    def uint(self):
+        return int(self._bits, 2) if self._bits else 0
+
+    @property
+    def int(self):
+        v = self.uint
+        n = len(self._bits)
+        if n and (v & (1 << (n - 1))):
+            v -= 1 << n
+        return v
+
+    @property
+    def hex(self):
+        bits = self._bits
+        if len(bits) % 8:
+            bits = bits + '0' * (8 - len(bits) % 8)
+        return '{:0{}x}'.format(int(bits, 2), len(bits) // 4) if bits else ''
+
+    def tobytes(self):
+        bits = self._bits
+        if len(bits) % 8:
+            bits = bits + '0' * (8 - len(bits) % 8)
+        return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+
+    def __eq__(self, other):
+        if isinstance(other, str) and other.startswith('0x'):
+            return self.uint == int(other, 16)
+        if isinstance(other, BitValue):
+            return self._bits == other._bits
+        return NotImplemented
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        return NotImplemented if r is NotImplemented else not r
+
+    def __len__(self):
+        return len(self._bits)
+
+    def __repr__(self):
+        return 'BitValue(0x{})'.format(self.hex)
+
+
+def BitArray(value):
+    """Stand-in for bitstring.BitArray(...) usage in this script."""
+    if isinstance(value, BitValue):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return BitValue(''.join('{:08b}'.format(b) for b in value))
+    raise TypeError('unsupported BitArray argument: %r' % (value,))
+
+
+class BitChunk(object):
+    """Bit-addressed view over an in-memory bytes block (one RTMD block)."""
+
+    def __init__(self, data, pos=0, nbits=None):
+        self.data = data
+        self.pos = pos
+        self.nbits = len(data) * 8 if nbits is None else nbits
+        self._bits = None
+
+    def bits(self):
+        if self._bits is None:
+            self._bits = ''.join('{:08b}'.format(b) for b in self.data)
+        return self._bits
+
+    def find(self, pattern, start=None, bytealigned=True):
+        sb = self.bits()
+        pat = _pattern_bits(pattern)
+        p = sb.find(pat, 0 if start is None else start)
+        while p >= 0 and bytealigned and (p % 8) != 0:
+            p = sb.find(pat, p + 1)
+        if p < 0:
+            return ()
+        self.pos = p
+        return (p,)
+
+    def rfind(self, pattern, bytealigned=True):
+        sb = self.bits()
+        pat = _pattern_bits(pattern)
+        p = sb.rfind(pat)
+        while p >= 0 and bytealigned and (p % 8) != 0:
+            p = sb.rfind(pat, 0, p)
+        if p < 0:
+            return ()
+        self.pos = p
+        return (p,)
+
+    def read(self, spec):
+        kind, n = _parse_spec(spec)
+        if self.pos + n > self.nbits:
+            raise ReadError('not enough data in RTMD block (pos=%d, need=%d, len=%d)'
+                            % (self.pos, n, self.nbits))
+        v = BitValue(self.bits()[self.pos:self.pos + n])
+        self.pos += n
+        if isinstance(spec, str):
+            # bitstring returns plain ints for formatted reads like 'int:4' / 'uint:12'
+            return v.int if kind.startswith('int') else v.uint
+        return v
+
+    def __contains__(self, pattern):
+        return self.bits().find(_pattern_bits(pattern)) >= 0
+
+    def __eq__(self, other):
+        if isinstance(other, str) and other.startswith('0x'):
+            return self.bits()[:self.nbits] == _hex_to_bits(other)
+        return NotImplemented
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        return NotImplemented if r is NotImplemented else not r
+
+    @property
+    def hex(self):
+        return BitValue(self.bits()[:self.nbits]).hex
+
+    def tofile(self, f):
+        f.write(BitValue(self.bits()[:self.nbits]).tobytes())
+
+
+class ConstBitStream(object):
+    """Read-only bit stream over a file (mmap based; byte-aligned find/reads)."""
+
+    def __init__(self, filename=None, offset=0, data=None):
+        self._f = open(filename, 'rb')
+        self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+        self._base = offset // 8
+        self._size_bits = (len(self._mm) - self._base) * 8
+        self.pos = 0
+
+    def close(self):
+        self._mm.close()
+        self._f.close()
+
+    def find(self, pattern, start=None, bytealigned=True):
+        bits = _pattern_bits(pattern)
+        if len(bits) % 8:
+            raise ValueError('only byte-aligned patterns are supported')
+        pb = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+        start_bit = self.pos if start is None else start
+        start_byte = start_bit // 8
+        idx = self._mm.find(pb, self._base + start_byte)
+        if idx < 0:
+            return ()
+        p = (idx - self._base) * 8
+        self.pos = p
+        return (p,)
+
+    def rfind(self, pattern, bytealigned=True):
+        bits = _pattern_bits(pattern)
+        if len(bits) % 8:
+            raise ValueError('only byte-aligned patterns are supported')
+        pb = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+        idx = self._mm.rfind(pb, self._base)
+        if idx < 0:
+            return ()
+        p = (idx - self._base) * 8
+        self.pos = p
+        return (p,)
+
+    def read(self, spec):
+        kind, n = _parse_spec(spec)
+        if self.pos + n > self._size_bits:
+            raise ReadError('read past end of file')
+        start = self.pos
+        end = start + n
+        first = start // 8
+        last = (end + 7) // 8
+        raw = self._mm[self._base + first:self._base + last]
+        bits = ''.join('{:08b}'.format(b) for b in raw)
+        off = start % 8
+        self.pos = end
+        v = BitValue(bits[off:off + n])
+        if isinstance(spec, str):
+            return v.int if kind.startswith('int') else v.uint
+        return v
+
+    def __getitem__(self, sl):
+        start = 0 if sl.start is None else sl.start
+        stop = self._size_bits if sl.stop is None else sl.stop
+        if start % 8 == 0 and (stop - start) % 8 == 0:
+            data = self._mm[self._base + start // 8:self._base + stop // 8]
+            return BitChunk(bytes(data))
+        first = start // 8
+        last = (stop + 7) // 8
+        raw = self._mm[self._base + first:self._base + last]
+        bits = ''.join('{:08b}'.format(b) for b in raw)
+        off = start % 8
+        return BitValue(bits[off:off + (stop - start)])
+
+
+# TrackPointExtension namespace (Garmin v1, understood by DashWare and other tools)
+GPXTPX_NS = 'http://www.garmin.com/xmlschemas/TrackPointExtension/v1'
+from datetime import datetime, timedelta, timezone
 import argparse
 import gpxpy
 import gpxpy.gpx
@@ -41,6 +274,7 @@ parser.add_argument('-sidecar', action='store_true', help='Key to generate XML s
 parser.add_argument('-gpx', action='store_true', help='Write GPX Track file if GPS data available')
 parser.add_argument('-check',action='store_true', help='Just output some basic file data')
 parser.add_argument('-sens',action='store_true', help='Try to extract embedded gyroscope, accelerometer and OSS-sensor data if found (RX0M2 and RX100M7 only yet)')
+parser.add_argument('-timeonly',action='store_true', help='Write only the recording time (camera timestamp tag 0xe304) to the SRT file')
 
 args = parser.parse_args()
 
@@ -140,7 +374,7 @@ def getdist():
         if dist >= 65500 :
             dist = 'Inf.'
         else: dist = str(dist)+'m'
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     return dist
 
 #Get Accel/Gyro TEST
@@ -163,6 +397,8 @@ def get_gyro():
         sub.pos+=32
         rows = sub.read('int:32')
         sets = sub.read('int:32')
+        if rows <= 0:
+            return None
         #os.system('cls')
         #sys.stdout.write ('\rFrame: '+str(c))
         for i in range(rows):
@@ -173,7 +409,7 @@ def get_gyro():
             gyro_temp.append(str(c)+','+str(gyro_ts)+','+str(pitch)+","+str(roll)+","+str(yaw))
 
 
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     return None
 
 #0xe437 - 4 bytes
@@ -187,7 +423,7 @@ def get_0xe437():
         rows = sub.read('int:32')
         sys.stdout.write ('\n0x0437 =' + str(rows))
 
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     return None
 
 #0xe447 - 4 bytes
@@ -201,7 +437,7 @@ def get_0xe447():
         rows = sub.read('int:32')
         sys.stdout.write ('    0x0447 =' + str(rows))
 
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     return None
 
 #0xe447 - 8 bytes - Changing!!!
@@ -215,7 +451,7 @@ def get_0xe409():
 
         #print ('0x0409 = ' + str(sub.read('int:32')) + '   '+ str(sub.read('int:32')))
 
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     return None
 
 #0xe416
@@ -229,6 +465,7 @@ def get_oss_table():
         rows = sub.read('int:32')
         sets = sub.read('int:32')
         if sets != 16: return None
+        if rows <= 0: return None
         for i in range (rows):
             set=[]
             for k in range (int(sets/4)):
@@ -248,7 +485,7 @@ def get_oss_table():
             oss_temp.append(str(c)+'|'+str(sub.read('int:32'))+'|'+str(sub.read('int:32'))+'|'+str(sub.read('int:32'))+'|'+str(sub.read('int:32')))
         """
 
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     return None
 
 def get_0xe423():
@@ -284,7 +521,7 @@ def get_0xe423():
             oss_temp.append(str(c)+'|'+str(sub.read('int:32'))+'|'+str(sub.read('int:32'))+'|'+str(sub.read('int:32'))+'|'+str(sub.read('int:32')))
         """
 
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     return None
 
 #0xe44b
@@ -297,6 +534,8 @@ def get_accel():
         sub.pos+=32
         rows = sub.read('int:32')
         sets = sub.read('int:32')
+        if rows <= 0:
+            return None
         #os.system('cls')
         #sys.stdout.write ('\rFrame: '+str(c))
         for i in range(rows):
@@ -315,7 +554,7 @@ def get_accel():
             #print (b1,b2,b3)
 
 
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     return None
 
 #
@@ -330,7 +569,7 @@ def getss():
         sub.pos+=32
         ss1 = sub.read(32).uint
         ss2 = sub.read(32).uint
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+    except (ReadError, ValueError) : return 'N/A'
     ss = str(ss1) + '/' +str(ss2)
     return str(ss)
 
@@ -345,7 +584,7 @@ def getiso():
     try:
         sub.pos+=32
         iso = sub.read(16).uint
-    except (bitstring.ReadError, ValueError, UnicodeDecodeError) : return 'N/A'
+    except (ReadError, ValueError, UnicodeDecodeError) : return 'N/A'
     return str(iso)
 
 def getdb():
@@ -383,7 +622,7 @@ def getwbmode():
             wb = 'Hold'
         elif wb == 3:
             wb = 'One Push'
-    except (bitstring.ReadError, ValueError, UnicodeDecodeError) : return 'N/A'
+    except (ReadError, ValueError, UnicodeDecodeError) : return 'N/A'
     return str(wb)
 
 def getaf():
@@ -413,7 +652,7 @@ def gettime():
     try:
         sub.pos+=40
         time = str(sub.read(16).hex)+'/'+str(sub.read(8).hex)+'/'+str(sub.read(8).hex)+' '+str(sub.read(8).hex)+':'+str(sub.read(8).hex)+':'+str(sub.read(8).hex)
-    except (bitstring.ReadError, UnicodeDecodeError) : return 'N/A'
+    except (ReadError, UnicodeDecodeError) : return 'N/A'
     return str(time)
 
 
@@ -463,8 +702,8 @@ def getge():
         elif cp == '060e2b34040101060e06040101030105' : ge = ge + '/S-Gamut3.Cine'
         elif cp == '060e2b340401010d0401010103040000' : ge = ge + '/rec2020'
         else :
-            cp == 'ColorSpace Unkn/Custom'
-    except (bitstring.ReadError, ValueError) : return 'N/A'
+            ge = ge + '/ColorSpace Unkn/Custom'
+    except (ReadError, ValueError) : return 'N/A'
     return ge
 
 '''
@@ -507,7 +746,9 @@ def getgps(old_dt):
 #        return gps
 
     try:
-        sub.find('0x85000004',bytealigned = True)
+        k = sub.find('0x85000004',bytealigned = True)
+        if len(k) == 0:
+            return 'N/A', old_dt
 
         sub.pos+=32
         #read 0x850000 - GPS Ver
@@ -527,8 +768,7 @@ def getgps(old_dt):
         l6 = sub.read(4*8).uint
 
         if ( l2 == 0 or l4 == 0 or l6 == 0):
-            gps = 'N/A'
-            return gps
+            return 'N/A', old_dt
 
         #write latitute string for text output
         lat = str(l1/l2) + '°' + str(l3/l4) + "'" + str(float(l5)/float(l6)) + '"'
@@ -548,8 +788,7 @@ def getgps(old_dt):
         l6 = sub.read(4*8).uint
 
         if ( l2 == 0 or l4 == 0 or l6 == 0):
-            gps = 'N/A'
-            return gps
+            return 'N/A', old_dt
 
         #write latitute string for text output
         lon = str(float(l1)/float(l2)) + '°' + str(float(l3)/float(l4)) + "'" + str(float(l5)/float(l6)) + '"'
@@ -577,8 +816,7 @@ def getgps(old_dt):
         l5 = sub.read(4*8).uint
         l6 = sub.read(4*8).uint
         if ( l2 == 0 or l4 == 0 or l6 == 0):
-            gps = 'N/A'
-            return gps
+            return 'N/A', old_dt
         #write timestamp for text output (hh:mm:ss.xxx)
         gpsts = str(int(float(l1)/float(l2))).zfill(2) + ':' + str(int(float(l3)/float(l4))).zfill(2) + ":" + str(int(float(l5)/float(l6))).zfill(2)
         #print (gpsts)
@@ -600,11 +838,12 @@ def getgps(old_dt):
 
         x850b = str(float(x850b_1)/float(x850b_2))
 
-        if sub.read(4*8) == '0x850c0001' :
+        k = sub.find('0x850c0001',bytealigned = True)
+        if len(k) != 0 :
+            sub.pos = k[0] + 32
             #read 0x850c -  1 byte - SpeedRef (K = km/h, M = mph, N = knots)
             x850c = BitArray(sub.read(8))
             x850c = x850c.tobytes().decode('utf-8')
-
             sub.pos+=32
             #read 0x850d - 8 bytes ([4]/[4]???) - SPEED
             x850d_1 = sub.read(4*8).uint
@@ -613,11 +852,12 @@ def getgps(old_dt):
             x850d = round(float(x850d_1)/float(x850d_2),2)
         else : x850d = 'N/A'
 
-        if sub.read(4*8) == '0x850e0001' :
+        k = sub.find('0x850e0001',bytealigned = True)
+        if len(k) != 0 :
+            sub.pos = k[0] + 32
             #read 0x850e - 1 byte - TrackRef (Direction Reference, T = True direction, M = Magnetic direction)
             x850e = BitArray(sub.read(8))
             x850e = x850e.tobytes().decode('utf-8')
-
             sub.pos+=32
             #read 0x850f - Course 8 bytes ([4]/[4]) (degrees from 0.0 to 359.99)
             x850f_1 = sub.read(4*8).uint
@@ -637,7 +877,9 @@ def getgps(old_dt):
             gps = gps + '\n' 'Speed: ' + str(x850d) + 'km/h   Course: ' + str(x850f)
 
         k = sub.find('0x851d000a',bytealigned = True)
-        sub.pos+=32
+        if len(k) == 0:
+            return 'N/A', old_dt
+        sub.pos = k[0] + 32
         gpxdate = BitArray(sub.read(8*10))
         gpxdate = gpxdate.tobytes().decode('utf-8')
         gpxdate = gpxdate.replace(':','-')
@@ -649,22 +891,21 @@ def getgps(old_dt):
         #write GPX.
 
         if (args.gpx and 'ExifGPS'.encode() in exifchk) and old_dt < dt.timestamp() :
+            point_time = datetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
+                                  tzinfo=timezone.utc)
             if x8505 != None:
-                gpx_point = gpxpy.gpx.GPXTrackPoint(latdd, londd, position_dilution = x850b, type_of_gpx_fix = (gpsmeasure+'d'),  elevation=(float(x8506) * (-1 if x8505 == 1 else 1)),
-                time=datetime(dt.year,dt.month,dt.day,dt.hour,dt.minute,dt.second))
+                gpx_point = gpxpy.gpx.GPXTrackPoint(latdd, londd, position_dilution = x850b,
+                    elevation=(float(x8506) * (-1 if x8505 == 1 else 1)), time=point_time)
             else :
-                gpx_point = gpxpy.gpx.GPXTrackPoint(latdd, londd, position_dilution = x850b, type_of_gpx_fix = (gpsmeasure+'d'),
-                time=datetime(dt.year,dt.month,dt.day,dt.hour,dt.minute,dt.second))
+                gpx_point = gpxpy.gpx.GPXTrackPoint(latdd, londd, position_dilution = x850b,
+                    time=point_time)
+            gpx_point.type_of_gpx_fix = (gpsmeasure + 'd')
             gpx_segment.points.append(gpx_point)
 
-        #GPX EXT TEST AREA
-
-            namespace = '{gpxtx}'
-            nsmap = {'gpxtpx' : namespace[1:-1]} #
-            root = mod_etree.Element(namespace + 'TrackPointExtension')
-
-            subnode1 = mod_etree.SubElement(root, namespace + 'speed')
-            subnode2 = mod_etree.SubElement(root, namespace + 'course')
+            # TrackPointExtension: speed (m/s) and course (deg)
+            root = mod_etree.Element('{' + GPXTPX_NS + '}TrackPointExtension')
+            subnode1 = mod_etree.SubElement(root, '{' + GPXTPX_NS + '}speed')
+            subnode2 = mod_etree.SubElement(root, '{' + GPXTPX_NS + '}course')
             if x850d != 'N/A' and x850c == 'K':
                 subnode1.text = str(round(x850d_1/x850d_2/3.6,2))
             elif x850d != 'N/A' and x850c == 'M':
@@ -674,12 +915,11 @@ def getgps(old_dt):
 
             if x850f != 'N/A' :
                 subnode2.text = str(x850f)
-            gpx.nsmap = nsmap
             if x850d != 'N/A' or x850f != 'N/A' :
                 gpx_point.extensions.append(root)
             old_dt = dt.timestamp()
 
-    except (bitstring.ReadError, UnicodeDecodeError) : return 'N/A'
+    except (ReadError, UnicodeDecodeError) : return 'N/A', old_dt
 
     return gps, old_dt
 
@@ -704,20 +944,34 @@ def opt_sidecar():
         print ('Error: No embedded Non-Realtime Metadata XML part found in file!')
         return
     endpos = s.find('0x3C2F4E6F6E5265616C54696D654D6574613E',bytealigned=True)
+    if endpos == ():
+        print ('Error: End of Non-Realtime Metadata XML part not found in file!')
+        return
     sidecar = s[pos[0]:(endpos[0]+18*8)]
-    with open(F[:-3]+'XML', 'wb') as f:
+    with open(base+'.XML', 'wb') as f:
         sidecar.tofile(f)
-    print ('Sidecar XML created: ' + (F[:-3]+'XML'))
+    print ('Sidecar XML created: ' + base+'.XML')
 
 def opt_muxmkv():
-    if os.path.isfile('ffmpeg.exe') == False :
+    ffmpeg = shutil.which('ffmpeg')
+    if ffmpeg is None :
         print ('')
-        print ('Error: No ffmpeg.exe found. MuxMKV operation skipped.')
-        exit()
+        print ('Error: ffmpeg not found in PATH. MuxMKV operation skipped.')
+        return
     print ('Muxing new file with built-in subtitle')
-    f = (F[:-3]+'srt')
-    fout = (F[:-4]+'_sub.mkv')
-    subprocess.call(['ffmpeg','-i',F,'-i',f,'-c','copy','-c:s','srt','-hide_banner','-y',fout]) #ccopy,cs,
+    f = (base+'.srt')
+    fout = (base+'_sub.mkv')
+    subprocess.call([ffmpeg,'-i',F,'-i',f,'-c','copy','-c:s','srt','-hide_banner','-y',fout]) #ccopy,cs,
+
+def rx_first(rx, buf, what):
+    """First regex match in buf or exit with a clear error."""
+    found = rx.findall(buf)
+    if len(found) == 0:
+        print ('Error: no non-realtime metadata entry "%s" found in file.' % what)
+        print ('       Is it an original Sony XAVC S clip (not re-encoded/concatenated)?')
+        sys.exit(1)
+    return found[0]
+
 
 #Main Program###
 
@@ -726,6 +980,7 @@ if not os.path.exists(args.infile) :
     sys.exit()
 
 F = args.infile
+base = os.path.splitext(F)[0]  # output files use same name: .srt .GPX .XML .csv .mkv
 
 print ('Opened file ' + F)
 
@@ -750,20 +1005,20 @@ else:
     sys.exit()
 
 all_the_data = open(F,'rb')
-offset = (int(filesize/mmap.ALLOCATIONGRANULARITY)-10)* mmap.ALLOCATIONGRANULARITY
+offset = max(0, int(filesize/mmap.ALLOCATIONGRANULARITY) - 10) * mmap.ALLOCATIONGRANULARITY
 
 m = mmap.mmap(all_the_data.fileno(),0,access=mmap.ACCESS_READ, offset = int(offset))
 pattern = b'Duration value="(.*?)"'#    .*?formatFps="(.*?)".*?Device manufacturer="(.*?)".*?modelName="(.*?)"'
 rx = re.compile(pattern, re.IGNORECASE|re.MULTILINE|re.DOTALL)
-duration = rx.findall(m)[0]
+duration = rx_first(rx, m, 'Duration')
 
 pattern = b'Device manufacturer="(.*?)"'#    .*?formatFps="(.*?)".*?Device manufacturer="(.*?)".*?modelName="(.*?)"'
 rx = re.compile(pattern, re.IGNORECASE|re.MULTILINE|re.DOTALL)
-vendor = rx.findall(m)[0]
+vendor = rx_first(rx, m, 'Device manufacturer')
 
 pattern = b'modelName="(.*?)"'#    .*?formatFps="(.*?)".*?Device manufacturer="(.*?)".*?modelName="(.*?)"'
 rx = re.compile(pattern, re.IGNORECASE|re.MULTILINE|re.DOTALL)
-modelname = rx.findall(m)[0]
+modelname = rx_first(rx, m, 'modelName')
 
 pattern = b'Group name="(.*?)"'#    .*?formatFps="(.*?)".*?Device manufacturer="(.*?)".*?modelName="(.*?)"'
 rx = re.compile(pattern, re.IGNORECASE|re.MULTILINE|re.DOTALL)
@@ -771,32 +1026,32 @@ exifchk = rx.findall(m)
 
 
 
-s = ConstBitStream(filename=F, offset = offset*8) #,length=(mmap.ALLOCATIONGRANULARITY),offset = offset
+s_tail = ConstBitStream(filename=F, offset = offset*8) # tail window stream
 # Get mdhd
-pos = s.rfind('0x6D646864',bytealigned=True)
-s.read(32).hex
-v = s.read(8).uint
-s.read(24).hex
+pos = s_tail.rfind('0x6D646864',bytealigned=True)
+s_tail.read(32).hex
+v = s_tail.read(8).uint
+s_tail.read(24).hex
 if v == 0:
-    s.read(32).uint
-else: s.read(64).uint
+    s_tail.read(32).uint
+else: s_tail.read(64).uint
 if v == 0:
-    s.read(32).uint
-else: s.read(64).uint
-ts = s.read(32).uint #i.e. 30000
+    s_tail.read(32).uint
+else: s_tail.read(64).uint
+ts = s_tail.read(32).uint #i.e. 30000
 
 if v == 0:
-    tdur = s.read(32).uint
-else: tdur = s.read(64).uint
+    tdur = s_tail.read(32).uint
+else: tdur = s_tail.read(64).uint
 
 #Get stts - 0x73747473
-pos = s.rfind('0x73747473',bytealigned=True)
-s.read(32).hex
-v = s.read(8).uint
-s.read(24).uint
-s.read(32).uint
-s.read(32).uint
-sd = s.read(32).uint
+pos = s_tail.rfind('0x73747473',bytealigned=True)
+s_tail.read(32).hex
+v = s_tail.read(8).uint
+s_tail.read(24).uint
+s_tail.read(32).uint
+s_tail.read(32).uint
+sd = s_tail.read(32).uint
 sdur = float(sd)/float(ts) #each frame duration
 
 
@@ -834,22 +1089,7 @@ if args.gpx and 'ExifGPS'.encode() in exifchk :
     gpx_track.segments.append(gpx_segment)
 
 
-    gpx.nsmap = {
-            'gpxtpx' : 'https://www.8garmin.com/xmlschemas/TrackPointExtension/v2',
-            'version' : '1.1',
-            'xsi' : 'http://www.w3.org/2001/XMLSchema-instance',
-            'targetNamespace' : 'http://www.topografix.com/GPX/1/1',
-            'elementFormDefault' : 'qualified'
-                }
-
-    gpx.schema_locations = [
-           #'http://www.garmin.com/xmlschemas/GpxExtensions/v3',
-           #'http://www.garmin.com/xmlschemas/GpxExtensionsv3.xsd',
-           'http://www.topografix.com/GPX/1/1',
-           'http://www.topografix.com/GPX/1/1/gpx.xsd',
-           'https://www.8garmin.com/xmlschemas/TrackPointExtension/v2',
-           'https://www.8garmin.com/xmlschemas/TrackPointExtensionv2.xsd'
-        ]
+    gpx.nsmap = {'gpxtpx': GPXTPX_NS}
 
 
 #GPX EXT TEST AREA - to delete
@@ -886,9 +1126,10 @@ else:
 f = io.StringIO()
 
 for c in range(int(duration)):
-    s = ConstBitStream(filename=F)
-    #Debug# print s
     samples = (s.find(sampl_string, start = offset, bytealigned=True))
+    if len(samples) == 0:
+        print ('\nWarning: no more RTMD samples found in file (frame %d of %s), stopping.' % (c + 1, duration.decode()))
+        break
     offset = samples[0] + block_length
     i = samples[0]
     sub = s[i:(i+block_length)]
@@ -904,14 +1145,14 @@ for c in range(int(duration)):
         f.write ('WB mode: '+ str(wb) + '  |  AF mode: ' + str(af) + '\n')
         if dist != 'N/A' :
             f.write ('Focus Distance: ' + dist + '\n') #'D.zoom: '+dz+'x '+ + '  ' + ge
-        if gps != 'N/A' :
+        if gps[0] != 'N/A' :
             #print (gps)
             f.write ('GPS: ' + gps[0] + '\n')
         if ge != 'N/A' :
             f.write (ge  + '\n')
         #f.write (time + '\n')
         f.write ('\n')
-        if gps != 'N/A' :
+        if gps[0] != 'N/A' :
             old_dt = gps[1]
         ssec=ssec+sdur
         """
@@ -944,23 +1185,26 @@ for c in range(int(duration)):
     ge = getge()
     if (args.gpx and 'ExifGPS'.encode() in exifchk) :
         gps = getgps(old_dt)
-    else : gps = 'N/A'
+    else : gps = ('N/A', old_dt)
     c+=1
     f.write (str(c) +'\n')
     f.write (str(sampletime(ssec,sdur)) + '\n')
-    f.write ('Frame: ' + str(c) + '/' + duration.decode() + '\n') #removed ('Model: ' + vendor + ' ' + modelname + ' |)
-    f.write (ae +'  ' + iso + '  Gain: ' + str(db) +'db' + '  F' + str(fn) + '  Shutter: ' + str(ss) + '\n')
-    f.write ('WB mode: '+ str(wb) + '  |  AF mode: ' + str(af) + '\n')
-    if dist != 'N/A' :
-        f.write ('Focus Distance: ' + dist + '\n') #'D.zoom: '+dz+'x '+ + '  ' + ge
-    if gps != 'N/A' :
-        f.write ('GPS: ' + gps[0] + '\n')
-    if ge != 'N/A' :
-        f.write (ge  + '\n')
-    #f.write (time + '\n') - timestamp (swiched off)
+    if args.timeonly:
+        f.write (str(time) + '\n')
+    else:
+        f.write ('Frame: ' + str(c) + '/' + duration.decode() + '\n') #removed ('Model: ' + vendor + ' ' + modelname + ' |)
+        f.write (ae +'  ' + iso + '  Gain: ' + str(db) +'db' + '  F' + str(fn) + '  Shutter: ' + str(ss) + '\n')
+        f.write ('WB mode: '+ str(wb) + '  |  AF mode: ' + str(af) + '\n')
+        if dist != 'N/A' :
+            f.write ('Focus Distance: ' + dist + '\n') #'D.zoom: '+dz+'x '+ + '  ' + ge
+        if gps[0] != 'N/A' :
+            f.write ('GPS: ' + gps[0] + '\n')
+        if ge != 'N/A' :
+            f.write (ge  + '\n')
+        #f.write (time + '\n') - timestamp (swiched off)
     f.write ('\n')
 
-    if gps != 'N/A' :
+    if gps[0] != 'N/A' :
         #print (gps)
         old_dt = float(gps[1])
     ssec=ssec+sdur
@@ -981,32 +1225,32 @@ for c in range(int(duration)):
             break
 """
 
-with open(F[:-3]+'srt', 'w') as outfile:
+with open(base+'.srt', 'w', encoding='utf-8') as outfile:
     outfile.write(f.getvalue())
 
 f.close()
 
 print ('\nLast frame processed:', c)
-print ('Success! SRT file created: ' + F[:-3]+'srt')
+print ('Success! SRT file created: ' + base+'.srt')
 
 
 #print (gps)
 
-if gps == "N/A":
+if gps[0] == "N/A":
     print("No GPS data found.")
 
 else:
     if args.gpx and 'ExifGPS'.encode() in exifchk:
         print ('Writting GPX file')
         #print ('Created GPX:', gpx.to_xml())
-        with open(F[:-3]+'GPX', 'w') as outfile:
+        with open(base+'.GPX', 'w', encoding='utf-8') as outfile:
             outfile.write(gpx.to_xml('1.1'))
-        print ('Finished writting GPX file:', F[:-3]+'GPX')
+        print ('Finished writting GPX file:', base+'.GPX')
 
 if args.sens:
     if len(gyro_temp) != 1:
         sys.stdout.write ('Gyroscope sensor data detected. Writting to CSV file... ')
-        with open(F[:-4]+'_gyro.csv', 'w') as outfile:
+        with open(base+'_gyro.csv', 'w', encoding='utf-8', newline='') as outfile:
             for line in gyro_temp:
                 outfile.write(line+'\n')
         sys.stdout.write ('Done\n')
@@ -1014,7 +1258,7 @@ if args.sens:
 
     if len(acc_temp) != 1:
         sys.stdout.write ('Accelerometer sensor data detected. Writting to CSV file... ')
-        with open(F[:-4]+'_accel.csv', 'w') as outfile:
+        with open(base+'_accel.csv', 'w', encoding='utf-8', newline='') as outfile:
             for line in acc_temp:
                 outfile.write(line+'\n')
         sys.stdout.write ('Done\n')
@@ -1022,7 +1266,7 @@ if args.sens:
 
     if len(oss_temp) != 1:
         sys.stdout.write ('Internal OSS sensor data detected. Writting to CSV file... ')
-        with open(F[:-4]+'_oss_data.csv', 'w') as outfile:
+        with open(base+'_oss_data.csv', 'w', encoding='utf-8', newline='') as outfile:
             for line in oss_temp:
                 outfile.write(line+'\n')
         sys.stdout.write ('Done\n')

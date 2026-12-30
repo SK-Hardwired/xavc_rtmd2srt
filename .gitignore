@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+.venv/
+venv/
+.idea/
+.vscode/
+*.srt
+*.GPX
+*.XML
+*.csv
+*_sub.mkv

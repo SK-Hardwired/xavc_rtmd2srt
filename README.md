@@ -1,64 +1,95 @@
 # XAVC S video real-time meta-data parser and GPS data extractor
-Extract realtime meta-data (i.e. per-frame) from Sony XAVC video and render to srt subtitle file.
 
-Extract GPS data (if video shot on GPS or Bluetooth-link enabled Sony camera) and extract to GPX file.
+> **Status: archived.** This repository is read-only and no longer maintained.
+> Kept as-is for reference. For gyro-based video stabilization and reading Sony telemetry
+> from newer cameras (a7 IV, a7S III, a7R V, FX3, a6700, …) see
+> [Gyroflow](https://github.com/gyroflow/gyroflow) and
+> [telemetry-parser](https://github.com/AdrianEddy/telemetry-parser).
+> The RTMD tag parser here was reverse-engineered/written by the author from the
+> EBU Tech 3349 / Sony CineAlta metadata structure; kept intact.
+> Prepared for archival with Hermes Agent.
 
-**New!** Extract raw per-frame gyro/accelerometer data from video clips recorded with DSC-RX100M7 and DSC-RX0M2 cameras
+Extract realtime meta-data (i.e. per-frame) from Sony XAVC S video and render it to an SRT subtitle
+file. Also extracts GPS data (if the clip was shot with built-in GPS or Bluetooth-linked GPS) to a
+GPX file, and raw per-frame gyro/accelerometer/OSS data to CSV (cameras that record it).
 
 ![alt text](ax700_meta_srt.jpg "Real-time shooting meta-data displayed in VLC over video")
 
-Besides of non-realtime metadata which MediaInfo or Exiftool can see, Sony cameras record many other real-time meta-data for every frame such as it's ISO, F number, shutter speed, AE mode and even focus distance in special Acquisition Meta-data section.
-
-Looks like this feature partially inherited by XAVC S from professional Sony XAVC codec and MXF container.
-
-This tool tries to extract this meta-data from XAVC S (MP4) file and create SRT subtitle file near the video file. When opened in VLC or whatever, it can be viewed and you can see the settings of camera for every frame of video in real time.
+Besides non-realtime metadata that MediaInfo or ExifTool can see, Sony cameras record real-time
+metadata for every frame: ISO, F-number, shutter speed, AE mode, focus distance, etc. in the
+Acquisition Metadata section (partially inherited by XAVC S from pro Sony XAVC/MXF). This tool
+extracts it from the XAVC S (MP4) file and creates an SRT file next to the video; open it in VLC (or
+any player) to see camera settings for every frame in real time.
 
 ![alt text](dashboard_video_example.jpg "Example of HDR-AS100V video with DashWare app using extracted GPX track")
 
-If video file has embedded GPS data (for example, Sony Action Cam record with built-in GPS or ILCE/RX with Bluetooth GPS link option used) you can extract GPS track to GPX. You may use it with GPS visualization apps/services to see your travel or with dashboard-overlay video editors to have nice gauges in your videos.
+If the file has embedded GPS data, you can extract the track to GPX — use it with GPS visualization
+apps/services or with dashboard-overlay video editors (DashWare, etc.).
 
-Meta-data supported:
-- ISO (N/A for most of camcorders and older ILCE/RX cameras)
-- Gain (dB)
-- Aperture value (F-number)
-- Shutter speed
-- Focusing distance: at what distance lens focused (for ILCE models, FDR-AX700; N/A for DSC-RX models)
-- Focusing mode (Manual, Autofocus)
-- Exposure mode (Auto/A/S/M)
-- Capture Gamma / ColorSpace (looks like it is fixed on first frame; meta-data not changed if Picture Profile changed on camera during recording)
-- recording date and time in YYYY/MM/DD HH/MM/SS format as it is set in camera settings (**output disabled yet**)
-- timecode (N/A for models w/o timecode fieature; **output not implemented yet**)
-- GPS coords, timestamp, elevation, DOP, GPSFix, [speed, heading] (if available)
-- raw gyro/accelerometer sensors data recorded into videos by new Sony Camera models (DSC-RX100M7 & DSC-RX0M2) to separate tables
+## Metadata supported
 
-Meta-data not supported (as no any existing consumer camera models record it):
-- lens focal length, zoom position
-- detailed autofocus method (spot/zone/multi e.t.c.)
-- white balance value in Kelvin (probably this tag recorded in RAW-cabable video/cinema cameras, e.g. CineAlta)
-- sensor readout mode and parameters (x,y resolution, dynamic range)
-- built-in camera/lens color/ND filters value
-- gamma curve/knee formulas/coefficients (as these are also important for very pro video/cinema cameras)
+- ISO (N/A for most camcorders and older ILCE/RX cameras), Gain (dB)
+- Aperture value (F-number), Shutter speed
+- Focusing distance (ILCE models, FDR-AX700; N/A for DSC-RX models)
+- Focusing mode (Manual/Autofocus), AF area mode
+- Exposure mode (Auto/A/S/M), WB mode
+- Capture Gamma / ColorSpace (fixed on first frame of a clip)
+- recording date and time as set in the camera (`-timeonly` exports it as SRT text)
+- GPS coords, timestamp, elevation, DOP, GPS fix (2d/3d), speed, course (if available)
+- raw gyro/accelerometer/OSS sensor data as CSV (`-sens`; DSC-RX100M7, DSC-RX0M2, ILCE-7SM3, ILME-FX3, ZV-1 OSS …)
 
+Not supported (no consumer camera records it): lens focal length/zoom position, detailed AF method,
+WB in Kelvin, sensor readout mode, built-in ND/filter data, gamma curve formulas.
 
-Windows x64 executable available (see zip file in files list). Usage: as any console app, accepts 1 required argument (full video file path or just file name if in the same folder)
-Example: **rtmd2srt.exe D:\Video\C0035.MP4**
+## Requirements
 
-Optional arguments:
-- **-sidecar** - extract embedded XML non-realtime metadata (similar to XML sidecar recorded by camera)
-- **-muxmkv** - create new MKV file with embedded subtitles stream with meta-data (requires **ffmpeg.exe** to be in same folder)
-- **-gpx** - extract per-frame GPS meta-data and export to GPX file (track: latitude, longtitude, timestamp, speed, DOP, gps_fix(2d/3d), course)
-- **-check** - display basic file check info. Camera model, fps, framecount, if GPS meta-data embedded
-- NEW! **-sens** - extract raw gyro/accelerometer data from videos recorded with new sony camera models (DSC-RX100M7 & DSC-RX0M2)
+- Python 3.8+ (no external bit library required anymore)
+- `gpxpy` (>= 1.5) — only used with `-gpx`
 
-Note: Works well with Sony ILCE-9/7RM3/7M3, DSC-RX10M4, FDR-AX700, ILCE-6000, ILCE-5100 videos. GPS export works well with DashWare editor
+Install:
 
-Written in: Python 3.7
-Required modules:
-- gpxpy (please replace the gpxpy file from original gpxpy package with included one)
-- bitstring
-- argparse
+```bash
+pip install -r requirements.txt
+```
 
-Reference:
-[EBU - Tech 3349 EBU Acquisition Technical Metadata Set](https://tech.ebu.ch/docs/tech/tech3349.pdf)
+(Windows executable from 2019 and the vendored patched `gpxpy` module were removed from the repo.)
 
-[Appendix (pg.70) of Sony CineAlta F65 manual](https://pro.sony/s3/cms-static-content/uploadfile/00/1237493055500.pdf)
+## Usage
+
+```bash
+python rtmd2srt.py D:\Video\C0035.MP4 [options]
+```
+
+Options:
+
+| Option | Description |
+|---|---|
+| `-gpx` | extract per-frame GPS metadata to a GPX file (lat/lon/time/speed/DOP/fix/course) |
+| `-sens` | extract raw gyro / accelerometer / OSS sensor data to CSV files |
+| `-sidecar` | extract embedded XML non-realtime metadata (like the XML sidecar the camera writes) |
+| `-check` | only print basic file info: camera model, fps, frame count, GPS presence |
+| `-timeonly` | write SRT with only the recording date/time (camera timestamp tag `0xe304`) |
+| `-muxmkv` | mux the created SRT into a new MKV file (requires `ffmpeg` in PATH) |
+
+Output files are created next to the source clip with the same base name:
+`.srt`, `.GPX`, `.XML`, `_gyro.csv`, `_accel.csv`, `_oss_data.csv`, `_sub.mkv`.
+All text output is UTF-8.
+
+Notes:
+- Works with ILCE-9/7RM3/7M3/7M4/7SM3/7C, ILME-FX3, ZV-1, DSC-RX10M4, FDR-AX700, ILCE-6000/5100 etc.
+  (camera list for 3072-byte RTMD blocks is inside the script). XAVC S (AVC) and XAVC-HS (HEVC) clips
+  are both accepted.
+- GPS GPX export works well with DashWare.
+- `-sens` units: accelerometer values are in 1/1000 g (≈9800 units at rest on one axis),
+  gyroscope values are raw signed 16-bit sensor units (scale differs per camera); `ts` column
+  accumulates the frame duration divided by the number of sensor rows per frame.
+- Press Esc (Windows) to stop early — processed data is still saved.
+
+## References
+
+- [EBU Tech 3349 — EBU Acquisition Technical Metadata Set](https://tech.ebu.ch/docs/tech/tech3349.pdf)
+- [Appendix (pg.70) of Sony CineAlta F65 manual](https://pro.sony/s3/cms-static-content/uploadfile/00/1237493055500.pdf)
+
+## License
+
+This is free and unencumbered software released into the public domain — see [LICENSE](LICENSE) (Unlicense).
